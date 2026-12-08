@@ -1,11 +1,49 @@
-# Bastion-RT
+# Bastion-RT 🛡️
 
-Bastion-RT is a small C17/POSIX watchdog prototype for experimenting with
-thread heartbeats, deadline detection, and shared-memory telemetry on Linux and
-QNX-compatible environments. It is not a certified safety component and does
-not itself guarantee hard-real-time deadlines, worker restart, or actuator
-safeing. A real deployment must connect the latched safe-state request to a
-system-specific, independently validated safety path.
+> **Deterministic, zero-allocation watchdog and process fault-containment
+> prototype for QNX 8.0 POSIX systems and Linux development.**
+
+[![QNX 8.0 target](https://img.shields.io/badge/target-QNX%208.0-blue?style=flat-square&logo=qnx)](https://www.qnx.com)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
+[![C17](https://img.shields.io/badge/standard-C17-orange.svg?style=flat-square)](https://en.wikipedia.org/wiki/C17_(C_standard))
+
+## Overview
+
+Bastion-RT supervises isolated worker **processes** using shared-memory
+heartbeats, monotonic deadlines, bounded termination, and a one-restart policy.
+It is a development prototype, not a certified safety component. It does not
+guarantee hard-real-time performance, recover arbitrary corrupted state, or
+operate actuators. Integrators must connect the safe-state latch to an
+independently verified system safety mechanism.
+
+The watchdog tick, worker heartbeat update, telemetry ring push/pop, and fatal
+signal handler paths do not call heap allocation functions. Memory is allocated
+or mapped before worker monitoring starts. Linux results are functional
+verification only; they are not QNX timing or certification evidence.
+
+## Architecture
+
+```mermaid
+graph TD
+    subgraph Supervisor["Bastion-RT supervisor"]
+        W["watchdog.c<br/>ClockCycles / monotonic deadlines"]
+        F["fault_handler.c<br/>bounded process containment"]
+        T["telemetry.c<br/>shared memory + SPSC ring"]
+        CLI["main.c<br/>CLI, worker lifecycle, dashboard"]
+        CLI --> W
+        W -->|missed deadline| F
+        W --> T
+        CLI --> T
+    end
+    subgraph Workers["Isolated worker processes"]
+        A["bastion_worker: healthy / jitter"]
+        B["bastion_worker: hang / fault"]
+    end
+    A -->|atomic heartbeat slot| T
+    B -->|atomic heartbeat slot / fatal exit| T
+    F -->|terminate and bounded respawn| B
+    T -->|SPSC telemetry events| CLI
+```
 
 ## Project layout
 
@@ -13,66 +51,152 @@ system-specific, independently validated safety path.
 .devcontainer/devcontainer.json
 CMakeLists.txt
 include/bastion.h
+src/main.c
+src/worker.c
 src/watchdog.c
 src/fault_handler.c
 src/telemetry.c
-src/main.c
 ```
 
-## Build and run
+## GitHub Codespaces (Linux)
 
-Requires CMake 3.16+, a C17 compiler, pthreads, and POSIX shared-memory
-interfaces. From the repository root:
+The devcontainer installs C/C++ tools, CMake, and Ninja. From the repository
+root, configure, build, and run:
 
 ```sh
-cmake -B build && cmake --build build
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+./build/bastion_daemon --help
 ./build/bastion_daemon --stress-test
 ```
 
-The stress test starts one worker that continues heartbeating and another that
-stops after 20 heartbeats. The watchdog detects the missed 100 ms deadline,
-latches its safe-state request, displays telemetry, joins the workers, and
-exits. To run a healthy worker for a bounded period:
+The stress run starts healthy, stalled-heartbeat, and faulting workers. The
+supervisor records the fault, terminates the stalled process, starts one bounded
+replacement for each failed worker, and exits after its two-second test window.
+To exercise two ordinary healthy workers for five seconds:
 
 ```sh
-./build/bastion_daemon --duration 10
+./build/bastion_daemon --workers 2 --deadline-us 100000 --duration 5
 ```
 
-`--help` lists the command-line options. The daemon creates a process-specific
-POSIX shared-memory object and prints its name. The telemetry ring is single
-producer/single consumer: the included terminal dashboard is its consumer. An
-external exporter can attach using `bastion_telemetry_attach()` instead, but
-must be the only consumer while doing so. The owner unlinks the object on
-shutdown.
+Machine-readable events and summary are available with `--json`:
 
-## Design and operational limits
+```sh
+./build/bastion_daemon --stress-test --json
+```
 
-- Worker records, histograms, and the 256-event telemetry ring are statically
-  sized. The watchdog tick and heartbeat paths do not allocate heap memory.
-- The watchdog uses `CLOCK_MONOTONIC`, atomic heartbeat timestamps, and
-  `pthread_kill(thread, 0)` to check whether a registered thread still exists.
-  POSIX does not provide a portable API to poll arbitrary thread execution
-  state through `pthread_attr_t`; attributes configure worker creation here.
-- Telemetry uses an SPSC ring in a `shm_open()`/`mmap()` region. Startup rejects
-  platforms where its index atomics are not lock-free. Shared-memory atomic
-  interoperability still depends on the target ABI and toolchain.
-- `SIGINT` and `SIGTERM` request orderly shutdown. `SIGSEGV` and `SIGABRT` use
-  only an async-signal-safe diagnostic write followed by `_Exit()`. A signal
-  handler cannot safely resume a faulting thread or isolate/restart it.
-  Recoverable fault isolation requires a separate worker process or
-  platform-specific supervision.
-- The configured 100 ms worker heartbeat deadline is a demonstration value,
-  not a 50 microsecond jitter guarantee. Linux scheduling, timer resolution,
-  compiler behavior, and hardware all affect observed latency. QNX compilation
-  and timing characteristics must be validated with the actual QNX SDP,
-  toolchain, scheduler configuration, and target hardware.
+For focused worker behavior, `--worker-mode healthy|jitter|hang|fault` applies
+the selected mode to each worker. `--workers` accepts 1–32;
+`--deadline-us` must be at least 4. The default heartbeat interval is one
+quarter of the selected deadline. `--duration` is optional for normal operation
+and accepts 1–86400 seconds. The JSON summary includes min/max/average
+deadline-overrun jitter. SIGINT/SIGTERM request shutdown.
 
-## API sketch
+If Ninja is unavailable outside the devcontainer, use CMake's default
+generator:
 
-`include/bastion.h` exposes initialization, worker registration/heartbeat,
-watchdog ticking, fault-state, and telemetry attach/publish/consume operations.
-The application owns the decision and implementation for what a safe-state
-request means; the watchdog does not restart threads or manipulate hardware.
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+## QNX SDP 8.0 and QEMU
+
+Use the QNX SDP 8.0 environment shell and the compiler variant matching the
+QEMU target. For an x86-64 QNX image, configure the environment and build with
+`qcc`:
+
+```sh
+export QNX_HOST=/path/to/qnx800/host/linux/x86_64
+export QNX_TARGET=/path/to/qnx800/target/qnx
+export PATH="$QNX_HOST/usr/bin:$PATH"
+
+cmake -S . -B build-qnx \
+  -DCMAKE_SYSTEM_NAME=QNX \
+  -DCMAKE_C_COMPILER=qcc \
+  -DCMAKE_C_COMPILER_ARG1=-Vgcc_ntox86_64 \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build-qnx
+```
+
+Alternatively, compile directly from the SDP shell (the variant below is for
+x86-64):
+
+```sh
+qcc -Vgcc_ntox86_64 -std=c17 -D_POSIX_C_SOURCE=200809L \
+  -Wall -Wextra -Werror -O3 -pthread -Iinclude \
+  src/main.c src/watchdog.c src/fault_handler.c src/telemetry.c \
+  -o bastion_daemon
+qcc -Vgcc_ntox86_64 -std=c17 -D_POSIX_C_SOURCE=200809L \
+  -Wall -Wextra -Werror -O3 -pthread -Iinclude \
+  src/worker.c src/watchdog.c src/fault_handler.c src/telemetry.c \
+  -o bastion_worker
+```
+
+Copy both binaries to the QNX 8.0 x86-64 QEMU guest filesystem, boot the
+QNX image using the launch command supplied by that image's BSP, then run in
+the guest:
+
+```sh
+./bastion_daemon --help
+./bastion_daemon --stress-test --json
+```
+
+QNX BSP images differ in boot firmware, disk layout, and QEMU device arguments;
+there is no universal QEMU launch command or image filename. The QEMU guest
+must provide POSIX shared memory and process APIs used by the program. Select
+the `qcc -V` compiler variant to match the guest architecture; the example
+above is not appropriate for other target architectures.
+
+## QNX 8.0 integration evidence / mapping
+
+The following are source-level integration points, not a claim that this
+Codespaces Linux host has run the QNX compiler or QEMU guest:
+
+| File | QNX-specific implementation |
+|---|---|
+| [src/watchdog.c](src/watchdog.c) | Under `__QNXNTO__`, includes `<sys/neutrino.h>` and `<sys/syspage.h>`; `bastion_clock_now_ns()` reads `ClockCycles()` and `SYSPAGE_ENTRY(qtime)->cycles_per_sec`. Non-QNX builds use `clock_gettime(CLOCK_MONOTONIC)`. |
+| [CMakeLists.txt](CMakeLists.txt) | Recognizes QNX system builds and the `QNX_TARGET` environment, selects `qcc` when needed, and configures both executables. |
+| [src/telemetry.c](src/telemetry.c) | Uses POSIX `shm_open`, `mmap`, and C17 lock-free atomics for worker heartbeat slots and a fixed-capacity SPSC telemetry ring. |
+| [src/fault_handler.c](src/fault_handler.c) | Worker fatal handlers only perform a lock-free atomic state latch, async-signal-safe `write`, and `_Exit`; the parent uses `kill`/`waitpid` with bounded polling for isolation. |
+| [src/main.c](src/main.c) | Uses POSIX `fork`/`exec`, supervision, CLI parsing, and bounded respawn policy. |
+
+`MsgSend`/`MsgReceive` are not required by this implementation: worker heartbeat
+transport is the shared-memory path. Verify that the QNX 8.0 compiler/target
+supports process-shared lock-free atomics for the selected ABI; startup checks
+the relevant atomic objects and fails if they are not lock-free.
+
+## Timing and benchmark methodology
+
+No latency or jitter benchmark numbers are claimed. To characterize a target,
+build with the target-specific optimized compiler, pin/configure worker and
+supervisor priorities using the system deployment policy, and collect repeated
+`--json` runs under both idle and representative CPU/I/O load. Compare
+heartbeat age, deadline-overrun `jitter_us`, fault response and telemetry
+drop-count distributions. Repeat on the actual QNX QEMU guest and production
+hardware; QEMU timing is not a substitute for target measurements.
+
+The stress deadline and worker interval are configurable. Linux scheduler
+latency and QEMU virtualization can produce missed deadlines even when the
+worker code is healthy, especially with very small deadlines.
+
+## Safety and concurrency boundaries
+
+- Worker records and telemetry events are fixed-size. The worker heartbeat
+  store and supervisor tick do not allocate heap memory.
+- The telemetry event queue is lock-free **SPSC**: one supervisor producer and
+  one exporter consumer. It is not an MPMC queue. Worker processes write only
+  their own atomic heartbeat slots.
+- A `SIGSEGV` or `SIGABRT` handler cannot safely resume a faulting process.
+  The worker latches its shared fault state and exits; the supervisor observes
+  process termination and applies a bounded restart budget.
+- Deadline misses trigger process termination, one restart attempt, and a
+  latched safe-state indication. A repeated failure exhausts the restart
+  budget and stops supervision. Application-specific actuator safeing remains
+  outside this prototype.
+- Shared-memory atomics must be lock-free and ABI-compatible across processes.
+  The program checks lock freedom, but platform/toolchain documentation and
+  target validation are still required.
 
 ## License
 

@@ -1,6 +1,12 @@
 {
-  "name": "Bastion-RT C Development",
+  "name": "Bastion-RT C17 Development",
   "image": "mcr.microsoft.com/devcontainers/cpp:1-ubuntu-24.04",
+  "features": {
+    "ghcr.io/devcontainers/features/cmake:1": {
+      "version": "latest"
+    },
+    "ghcr.io/devcontainers/features/ninja:1": {}
+  },
   "customizations": {
     "vscode": {
       "extensions": [
@@ -9,5 +15,5 @@
       ]
     }
   },
-  "postCreateCommand": "cmake -B build && cmake --build build"
+  "postCreateCommand": "cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build"
 }
