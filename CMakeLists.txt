@@ -53,3 +53,16 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 install(TARGETS bastion_daemon bastion_worker RUNTIME DESTINATION bin)
+
+include(CTest)
+if(BUILD_TESTING AND NOT BASTION_QNX)
+    add_test(
+        NAME daemon_help
+        COMMAND bastion_daemon --help
+    )
+    add_test(
+        NAME daemon_stress
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/smoke_test.sh
+                $<TARGET_FILE:bastion_daemon>
+    )
+endif()

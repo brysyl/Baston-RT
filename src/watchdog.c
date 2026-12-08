@@ -12,6 +12,8 @@
 
 #define NS_PER_SECOND UINT64_C(1000000000)
 #define NS_PER_US UINT64_C(1000)
+#define BASTION_PULSE_TIMER 1
+#define BASTION_PULSE_HEARTBEAT 2
 
 bastion_result_t bastion_clock_now_ns(uint64_t *now_ns)
 {
@@ -28,7 +30,8 @@ bastion_result_t bastion_clock_now_ns(uint64_t *now_ns)
     const uint64_t cycles = ClockCycles();
     const uint64_t whole_seconds = cycles / cycles_per_second;
     const uint64_t remaining_cycles = cycles % cycles_per_second;
-    if (whole_seconds > UINT64_MAX / NS_PER_SECOND) {
+    if (whole_seconds > UINT64_MAX / NS_PER_SECOND ||
+        cycles_per_second > UINT64_MAX / NS_PER_SECOND) {
         return BASTION_ERR_LIMIT;
     }
     const uint64_t fraction_ns =
@@ -42,6 +45,167 @@ bastion_result_t bastion_clock_now_ns(uint64_t *now_ns)
     *now_ns = (uint64_t)now.tv_sec * NS_PER_SECOND + (uint64_t)now.tv_nsec;
 #endif
     return BASTION_OK;
+}
+
+bastion_result_t bastion_native_runtime_start(
+    bastion_native_runtime_t *runtime, uint64_t tick_interval_ns)
+{
+    if (runtime == NULL || tick_interval_ns == 0) {
+        return BASTION_ERR_INVALID;
+    }
+#if defined(__QNXNTO__)
+    memset(runtime, 0, sizeof(*runtime));
+    runtime->channel_id = -1;
+    runtime->connection_id = -1;
+    runtime->channel_id = ChannelCreate(0);
+    if (runtime->channel_id == -1) {
+        return BASTION_ERR_SYSTEM;
+    }
+    runtime->connection_id = ConnectAttach(
+        ND_LOCAL_NODE, 0, runtime->channel_id, _NTO_SIDE_CHANNEL, 0);
+    if (runtime->connection_id == -1) {
+        (void)ChannelDestroy(runtime->channel_id);
+        runtime->channel_id = -1;
+        return BASTION_ERR_SYSTEM;
+    }
+
+    struct sigevent event;
+    SIGEV_PULSE_INIT(
+        &event, runtime->connection_id, SIGEV_PULSE_PRIO_INHERIT,
+        BASTION_PULSE_TIMER, 0);
+    runtime->timer_id = TimerCreate(CLOCK_MONOTONIC, &event);
+    if (runtime->timer_id == (timer_t)-1) {
+        (void)ConnectDetach(runtime->connection_id);
+        (void)ChannelDestroy(runtime->channel_id);
+        runtime->connection_id = -1;
+        runtime->channel_id = -1;
+        return BASTION_ERR_SYSTEM;
+    }
+
+    const struct itimerspec interval = {
+        .it_value = {
+            .tv_sec = (time_t)(tick_interval_ns / NS_PER_SECOND),
+            .tv_nsec = (long)(tick_interval_ns % NS_PER_SECOND)
+        },
+        .it_interval = {
+            .tv_sec = (time_t)(tick_interval_ns / NS_PER_SECOND),
+            .tv_nsec = (long)(tick_interval_ns % NS_PER_SECOND)
+        }
+    };
+    if (timer_settime(runtime->timer_id, 0, &interval, NULL) == -1) {
+        (void)TimerDestroy(runtime->timer_id);
+        (void)ConnectDetach(runtime->connection_id);
+        (void)ChannelDestroy(runtime->channel_id);
+        runtime->connection_id = -1;
+        runtime->channel_id = -1;
+        return BASTION_ERR_SYSTEM;
+    }
+    runtime->initialized = true;
+    return BASTION_OK;
+#else
+    (void)runtime;
+    (void)tick_interval_ns;
+    return BASTION_ERR_UNSUPPORTED;
+#endif
+}
+
+bastion_result_t bastion_native_runtime_wait(
+    bastion_native_runtime_t *runtime)
+{
+    if (runtime == NULL || !runtime->initialized) {
+        return BASTION_ERR_INVALID;
+    }
+#if defined(__QNXNTO__)
+    struct _pulse pulse;
+    for (;;) {
+        const int received = MsgReceivePulse(
+            runtime->channel_id, &pulse, sizeof(pulse), NULL);
+        if (received == 0) {
+            return BASTION_OK;
+        }
+        if (received == -1 && errno == EINTR) {
+            return BASTION_OK;
+        }
+        if (received == -1) {
+            return BASTION_ERR_SYSTEM;
+        }
+    }
+#else
+    return BASTION_ERR_UNSUPPORTED;
+#endif
+}
+
+void bastion_native_runtime_stop(bastion_native_runtime_t *runtime)
+{
+    if (runtime == NULL) {
+        return;
+    }
+#if defined(__QNXNTO__)
+    if (runtime->initialized) {
+        (void)TimerDestroy(runtime->timer_id);
+    }
+    if (runtime->connection_id >= 0) {
+        (void)ConnectDetach(runtime->connection_id);
+    }
+    if (runtime->channel_id >= 0) {
+        (void)ChannelDestroy(runtime->channel_id);
+    }
+#endif
+    memset(runtime, 0, sizeof(*runtime));
+    runtime->channel_id = -1;
+    runtime->connection_id = -1;
+}
+
+bastion_result_t bastion_native_worker_connect(
+    pid_t parent_pid, int channel_id, int *connection_id)
+{
+    if (parent_pid <= 0 || channel_id < 0 || connection_id == NULL) {
+        return BASTION_ERR_INVALID;
+    }
+#if defined(__QNXNTO__)
+    const int coid = ConnectAttach(
+        ND_LOCAL_NODE, parent_pid, channel_id, _NTO_SIDE_CHANNEL, 0);
+    if (coid == -1) {
+        return BASTION_ERR_SYSTEM;
+    }
+    *connection_id = coid;
+    return BASTION_OK;
+#else
+    (void)parent_pid;
+    (void)channel_id;
+    (void)connection_id;
+    return BASTION_ERR_UNSUPPORTED;
+#endif
+}
+
+bastion_result_t bastion_native_worker_pulse(
+    int connection_id, uint32_t worker_id)
+{
+    if (connection_id < 0 || worker_id == 0) {
+        return BASTION_ERR_INVALID;
+    }
+#if defined(__QNXNTO__)
+    if (MsgSendPulse(connection_id, SIGEV_PULSE_PRIO_INHERIT,
+                     BASTION_PULSE_HEARTBEAT, (int)worker_id) == -1) {
+        return BASTION_ERR_SYSTEM;
+    }
+    return BASTION_OK;
+#else
+    (void)connection_id;
+    (void)worker_id;
+    return BASTION_ERR_UNSUPPORTED;
+#endif
+}
+
+void bastion_native_worker_disconnect(int connection_id)
+{
+#if defined(__QNXNTO__)
+    if (connection_id >= 0) {
+        (void)ConnectDetach(connection_id);
+    }
+#else
+    (void)connection_id;
+#endif
 }
 
 static void publish_event(

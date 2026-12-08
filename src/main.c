@@ -24,6 +24,14 @@ typedef struct {
     char initial_mode[8];
 } supervised_worker_t;
 
+typedef struct {
+    uint64_t count;
+    uint64_t minimum_us;
+    uint64_t maximum_us;
+    uint64_t total_us;
+    uint64_t buckets[32];
+} poll_latency_stats_t;
+
 static volatile sig_atomic_t shutdown_requested = 0;
 
 static void lifecycle_signal_handler(int signal_number)
@@ -58,6 +66,48 @@ static int sleep_ns(uint64_t duration_ns)
     return 0;
 }
 
+static void record_poll_latency(poll_latency_stats_t *stats, uint64_t elapsed_ns)
+{
+    uint64_t elapsed_us = (elapsed_ns + UINT64_C(999)) / UINT64_C(1000);
+    if (elapsed_us == 0) {
+        elapsed_us = 1;
+    }
+    if (stats->count == 0 || elapsed_us < stats->minimum_us) {
+        stats->minimum_us = elapsed_us;
+    }
+    if (elapsed_us > stats->maximum_us) {
+        stats->maximum_us = elapsed_us;
+    }
+    ++stats->count;
+    stats->total_us += elapsed_us;
+
+    size_t bucket = 0;
+    uint64_t edge = 1;
+    while (bucket + 1U < sizeof(stats->buckets) / sizeof(stats->buckets[0]) &&
+           elapsed_us > edge) {
+        ++bucket;
+        edge <<= 1U;
+    }
+    ++stats->buckets[bucket];
+}
+
+static uint64_t poll_latency_p99_us(const poll_latency_stats_t *stats)
+{
+    if (stats->count == 0) {
+        return 0;
+    }
+    const uint64_t target = (stats->count * 99U + 99U) / 100U;
+    uint64_t cumulative = 0;
+    for (size_t i = 0; i < sizeof(stats->buckets) / sizeof(stats->buckets[0]);
+         ++i) {
+        cumulative += stats->buckets[i];
+        if (cumulative >= target) {
+            return UINT64_C(1) << i;
+        }
+    }
+    return stats->maximum_us;
+}
+
 static int parse_u64(const char *text, uint64_t *value)
 {
     if (text == NULL || value == NULL || text[0] == '\0' ||
@@ -88,7 +138,7 @@ static void print_usage(const char *program)
         "Usage: %s [--stress-test] [--workers N] [--deadline-us U] "
         "[--worker-mode MODE] [--json] [--duration SECONDS]\n"
         "  --stress-test       Run healthy, stalled, and faulting workers\n"
-        "  --workers N         Worker processes, 1..32 (default 1; stress 3)\n"
+        "  --workers N         Worker processes, 1..32 (default 1; stress 4)\n"
         "  --deadline-us U     Heartbeat deadline in microseconds (default 100000)\n"
         "  --worker-mode MODE  healthy, jitter, hang, or fault\n"
         "  --json              Emit JSON-lines telemetry and summary\n"
@@ -121,10 +171,14 @@ static pid_t spawn_worker(
     const char *shm_name,
     uint32_t worker_id,
     const char *mode,
-    uint64_t interval_us)
+    uint64_t interval_us,
+    int qnx_channel_id)
 {
     char worker_id_text[16];
     char interval_text[32];
+#if defined(__QNXNTO__)
+    char channel_text[16];
+#endif
     const int id_length =
         snprintf(worker_id_text, sizeof(worker_id_text), "%" PRIu32, worker_id);
     const int interval_length = snprintf(
@@ -135,6 +189,17 @@ static pid_t spawn_worker(
         errno = EOVERFLOW;
         return (pid_t)-1;
     }
+#if defined(__QNXNTO__)
+    const int channel_length =
+        snprintf(channel_text, sizeof(channel_text), "%d", qnx_channel_id);
+    if (channel_length < 0 ||
+        (size_t)channel_length >= sizeof(channel_text)) {
+        errno = EOVERFLOW;
+        return (pid_t)-1;
+    }
+#else
+    (void)qnx_channel_id;
+#endif
 
     const pid_t pid = fork();
     if (pid == -1) {
@@ -146,6 +211,9 @@ static pid_t spawn_worker(
                "--id", worker_id_text,
                "--mode", mode,
                "--interval-us", interval_text,
+#if defined(__QNXNTO__)
+               "--qnx-chid", channel_text,
+#endif
                (char *)NULL);
         _Exit(127);
     }
@@ -196,6 +264,7 @@ static int handle_worker_failure(
     const char *worker_path,
     uint64_t deadline_us,
     uint64_t interval_us,
+    int qnx_channel_id,
     bool stress_test,
     bool json_output)
 {
@@ -251,7 +320,7 @@ static int handle_worker_failure(
         stress_test ? "healthy" : worker->initial_mode;
     const pid_t new_pid = spawn_worker(
         worker_path, telemetry->name, worker->id,
-        restart_mode, interval_us);
+        restart_mode, interval_us, qnx_channel_id);
     if (new_pid <= 0) {
         return -1;
     }
@@ -286,6 +355,7 @@ int main(int argc, char **argv)
                 print_usage(argv[0]);
                 return EXIT_FAILURE;
             }
+
             workers_were_specified = true;
         } else if (strcmp(argv[i], "--deadline-us") == 0 && i + 1 < argc) {
             if (parse_u64(argv[++i], &deadline_us) == -1 ||
@@ -315,7 +385,7 @@ int main(int argc, char **argv)
         }
     }
     if (stress_test && !workers_were_specified) {
-        workers_value = 3;
+        workers_value = 4;
     }
 
     if (install_lifecycle_handlers() == -1) {
@@ -352,9 +422,38 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
+    bastion_native_runtime_t native_runtime = {
+        .channel_id = -1,
+        .connection_id = -1,
+        .timer_id = (timer_t)0,
+        .initialized = false
+    };
+#if defined(__QNXNTO__)
+    bastion_resource_manager_t resource_manager = {0};
+    if (bastion_native_runtime_start(
+            &native_runtime, MONITOR_INTERVAL_NS) != BASTION_OK) {
+        (void)fprintf(stderr, "QNX pulse/timer initialization failed: %s\n",
+                      strerror(errno));
+        bastion_telemetry_close(&telemetry);
+        return EXIT_FAILURE;
+    }
+    if (bastion_resource_manager_start(
+            &resource_manager, &telemetry, &watchdog) != BASTION_OK) {
+        (void)fprintf(stderr, "QNX resource manager initialization failed: %s\n",
+                      strerror(errno));
+        bastion_native_runtime_stop(&native_runtime);
+        bastion_telemetry_close(&telemetry);
+        return EXIT_FAILURE;
+    }
+#endif
+
     char worker_path[1024];
     if (build_worker_path(argv[0], worker_path, sizeof(worker_path)) == -1) {
         (void)fprintf(stderr, "worker executable path is too long\n");
+#if defined(__QNXNTO__)
+        bastion_resource_manager_stop(&resource_manager);
+        bastion_native_runtime_stop(&native_runtime);
+#endif
         bastion_telemetry_close(&telemetry);
         return EXIT_FAILURE;
     }
@@ -373,8 +472,10 @@ int main(int argc, char **argv)
         const char *mode = worker_mode;
         if (stress_test) {
             if (i == 1U) {
-                mode = "hang";
+                mode = worker_count >= 4U ? "healthy" : "hang";
             } else if (i == 2U) {
+                mode = worker_count >= 4U ? "jitter" : "fault";
+            } else if (i == 3U) {
                 mode = "fault";
             } else {
                 mode = "healthy";
@@ -383,7 +484,8 @@ int main(int argc, char **argv)
         (void)snprintf(
             worker->initial_mode, sizeof(worker->initial_mode), "%s", mode);
         const pid_t pid = spawn_worker(
-            worker_path, telemetry.name, worker->id, mode, interval_us);
+            worker_path, telemetry.name, worker->id, mode, interval_us,
+            native_runtime.channel_id);
         if (pid <= 0 ||
             bastion_watchdog_register_process(
                 &watchdog, &telemetry, worker->id, pid, deadline_us, 0) !=
@@ -408,6 +510,10 @@ int main(int argc, char **argv)
             (void)bastion_fault_terminate_process(
                 workers[i].pid, TERMINATION_GRACE_MS, &status);
         }
+#if defined(__QNXNTO__)
+        bastion_resource_manager_stop(&resource_manager);
+        bastion_native_runtime_stop(&native_runtime);
+#endif
         bastion_telemetry_close(&telemetry);
         return EXIT_FAILURE;
     }
@@ -429,12 +535,27 @@ int main(int argc, char **argv)
     }
     int exit_status = EXIT_SUCCESS;
     bool exhausted_restart_budget = false;
+    poll_latency_stats_t poll_latency = {0};
     while (!startup_failed && !shutdown_requested) {
+        uint64_t poll_started_ns = 0;
+        if (bastion_clock_now_ns(&poll_started_ns) != BASTION_OK) {
+            (void)fprintf(stderr, "monotonic clock read failed\n");
+            exit_status = EXIT_FAILURE;
+            break;
+        }
         if (bastion_watchdog_tick(&watchdog, &telemetry) != BASTION_OK) {
             (void)fprintf(stderr, "watchdog tick failed\n");
             exit_status = EXIT_FAILURE;
             break;
         }
+        uint64_t poll_finished_ns = 0;
+        if (bastion_clock_now_ns(&poll_finished_ns) != BASTION_OK ||
+            poll_finished_ns < poll_started_ns) {
+            (void)fprintf(stderr, "monotonic clock read failed\n");
+            exit_status = EXIT_FAILURE;
+            break;
+        }
+        record_poll_latency(&poll_latency, poll_finished_ns - poll_started_ns);
         drain_telemetry(&telemetry, json_output);
 
         for (uint32_t i = 0; i < worker_count; ++i) {
@@ -443,7 +564,8 @@ int main(int argc, char **argv)
             }
             const int failure_result = handle_worker_failure(
                 &workers[i], &watchdog, &telemetry, worker_path, deadline_us,
-                interval_us, stress_test, json_output);
+                interval_us, native_runtime.channel_id, stress_test,
+                json_output);
             if (failure_result < 0) {
                 (void)fprintf(stderr,
                               "worker %" PRIu32
@@ -478,12 +600,21 @@ int main(int argc, char **argv)
             now_ns - run_started_ns >= effective_duration_ns) {
             break;
         }
+#if defined(__QNXNTO__)
+        if (bastion_native_runtime_wait(&native_runtime) != BASTION_OK) {
+            (void)fprintf(stderr, "QNX pulse receive failed: %s\n",
+                          strerror(errno));
+            exit_status = EXIT_FAILURE;
+            break;
+        }
+#else
         if (sleep_ns(MONITOR_INTERVAL_NS) == -1) {
             (void)fprintf(stderr, "monitor sleep failed: %s\n",
                           strerror(errno));
             exit_status = EXIT_FAILURE;
             break;
         }
+#endif
     }
 
     for (uint32_t i = 0; i < worker_count; ++i) {
@@ -500,6 +631,10 @@ int main(int argc, char **argv)
         }
     }
 
+#if defined(__QNXNTO__)
+    bastion_resource_manager_stop(&resource_manager);
+    bastion_native_runtime_stop(&native_runtime);
+#endif
     drain_telemetry(&telemetry, json_output);
     bastion_jitter_stats_t jitter_stats = {0};
     if (bastion_watchdog_get_jitter_stats(&watchdog, &jitter_stats) !=
@@ -514,16 +649,33 @@ int main(int argc, char **argv)
         atomic_load_explicit(&watchdog.fault_count, memory_order_relaxed);
     const uint64_t dropped = atomic_load_explicit(
         &telemetry.shared->dropped_events, memory_order_relaxed);
+    uint64_t recovery_count = 0;
+    for (uint32_t i = 0; i < worker_count; ++i) {
+        recovery_count += workers[i].restart_count;
+    }
+    const uint64_t average_poll_us = poll_latency.count == 0
+        ? 0
+        : poll_latency.total_us / poll_latency.count;
+    const uint64_t p99_poll_us = poll_latency_p99_us(&poll_latency);
     if (json_output) {
         (void)printf("{\"event\":\"summary\",\"faults\":%llu,"
                      "\"jitter_samples\":%llu,\"jitter_min_us\":%llu,"
                      "\"jitter_max_us\":%llu,\"jitter_avg_us\":%llu,"
+                     "\"poll_samples\":%llu,\"poll_min_us\":%llu,"
+                     "\"poll_avg_us\":%llu,\"poll_p99_us\":%llu,"
+                     "\"poll_max_us\":%llu,\"recovery_count\":%llu,"
                      "\"telemetry_dropped\":%llu,\"safe_state\":%s}\n",
                      (unsigned long long)faults,
                      (unsigned long long)jitter_stats.samples,
                      (unsigned long long)jitter_stats.minimum_us,
                      (unsigned long long)jitter_stats.maximum_us,
                      (unsigned long long)average_jitter_us,
+                     (unsigned long long)poll_latency.count,
+                     (unsigned long long)poll_latency.minimum_us,
+                     (unsigned long long)average_poll_us,
+                     (unsigned long long)p99_poll_us,
+                     (unsigned long long)poll_latency.maximum_us,
+                     (unsigned long long)recovery_count,
                      (unsigned long long)dropped,
                      bastion_watchdog_safe_state_requested(&watchdog)
                          ? "true"
@@ -531,13 +683,20 @@ int main(int argc, char **argv)
     } else {
         (void)printf(
             "Stopped: faults=%llu jitter_samples=%llu jitter_min=%lluus "
-            "jitter_max=%lluus jitter_avg=%lluus telemetry_dropped=%llu "
+            "jitter_max=%lluus jitter_avg=%lluus "
+            "poll_min=%lluus poll_avg=%lluus poll_p99=%lluus "
+            "poll_max=%lluus recovery_count=%llu telemetry_dropped=%llu "
             "safe_state=%s\n",
             (unsigned long long)faults,
             (unsigned long long)jitter_stats.samples,
             (unsigned long long)jitter_stats.minimum_us,
             (unsigned long long)jitter_stats.maximum_us,
             (unsigned long long)average_jitter_us,
+            (unsigned long long)poll_latency.minimum_us,
+            (unsigned long long)average_poll_us,
+            (unsigned long long)p99_poll_us,
+            (unsigned long long)poll_latency.maximum_us,
+            (unsigned long long)recovery_count,
             (unsigned long long)dropped,
             bastion_watchdog_safe_state_requested(&watchdog) ? "yes" : "no");
     }

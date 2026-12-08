@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -93,7 +94,7 @@ typedef struct {
     _Atomic uint32_t state;
 } bastion_worker_t;
 
-typedef struct {
+struct bastion_watchdog {
     bastion_worker_t workers[BASTION_MAX_WORKERS];
     _Atomic uint32_t safe_state_requested;
     _Atomic uint64_t fault_count;
@@ -103,7 +104,7 @@ typedef struct {
     _Atomic uint64_t jitter_total_us;
     _Atomic uint64_t jitter_histogram[BASTION_JITTER_BUCKETS];
     uint32_t worker_count;
-} bastion_watchdog_t;
+};
 
 typedef struct {
     uint64_t samples;
@@ -113,8 +114,31 @@ typedef struct {
     uint64_t histogram[BASTION_JITTER_BUCKETS];
 } bastion_jitter_stats_t;
 
+typedef struct {
+    int channel_id;
+    int connection_id;
+    timer_t timer_id;
+    bool initialized;
+} bastion_native_runtime_t;
+
+typedef struct {
+    void *implementation;
+} bastion_resource_manager_t;
+
+typedef struct bastion_watchdog bastion_watchdog_t;
+
 /* Monotonic time is nanoseconds from CLOCK_MONOTONIC or QNX ClockCycles. */
 bastion_result_t bastion_clock_now_ns(uint64_t *now_ns);
+bastion_result_t bastion_native_runtime_start(
+    bastion_native_runtime_t *runtime, uint64_t tick_interval_ns);
+bastion_result_t bastion_native_runtime_wait(
+    bastion_native_runtime_t *runtime);
+void bastion_native_runtime_stop(bastion_native_runtime_t *runtime);
+bastion_result_t bastion_native_worker_connect(
+    pid_t parent_pid, int channel_id, int *connection_id);
+bastion_result_t bastion_native_worker_pulse(
+    int connection_id, uint32_t worker_id);
+void bastion_native_worker_disconnect(int connection_id);
 
 /* Shared-memory telemetry lifecycle, heartbeat slots, and SPSC queue. */
 bastion_result_t bastion_telemetry_create(
@@ -130,6 +154,11 @@ bastion_result_t bastion_worker_heartbeat(
     bastion_telemetry_t *telemetry, uint32_t worker_id);
 bastion_result_t bastion_telemetry_format_json(
     const bastion_telemetry_event_t *event, char *buffer, size_t buffer_size);
+bastion_result_t bastion_resource_manager_start(
+    bastion_resource_manager_t *manager,
+    const bastion_telemetry_t *telemetry,
+    const bastion_watchdog_t *watchdog);
+void bastion_resource_manager_stop(bastion_resource_manager_t *manager);
 
 /* Parent-side process supervision; worker records are preallocated. */
 bastion_result_t bastion_watchdog_init(bastion_watchdog_t *watchdog);

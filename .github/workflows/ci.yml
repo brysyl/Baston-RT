@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build with warnings as errors
+        run: cmake --build build --parallel
+      - name: Unit and stress tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Hot-path allocator audit
+        run: scripts/audit_hotpath.sh build
+      - name: QNX guarded-code ABI syntax check
+        run: scripts/verify_qnx_paths.sh
